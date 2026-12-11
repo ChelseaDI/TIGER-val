@@ -279,7 +279,7 @@ class RecDataset(Dataset):
             if self.add_user_prefix:
                 user_prefix = self.user_prefix.format(user)
             one_data = dict()
-            history, target = seq[-self.max_len:-2], seq[-2]
+            history, target = seq[:-2][-self.max_len:], seq[-2]
 
             if self.add_user_prefix:
                 history = [user_prefix] + history
@@ -298,7 +298,7 @@ class RecDataset(Dataset):
             if self.add_user_prefix:
                 user_prefix = self.user_prefix.format(user)
             one_data = dict()
-            history, target = seq[-self.max_len:-1], seq[-1]
+            history, target = seq[:-1][-self.max_len:], seq[-1]
 
             if self.add_user_prefix:
                 history = [user_prefix] + history
