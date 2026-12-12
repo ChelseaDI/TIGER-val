@@ -1,10 +1,12 @@
 import argparse
+import ast
+import json
 import logging
+import math
+import os
+from collections import defaultdict
 
 import torch
-import os
-
-import json
 
 from utils import set_seed, RecDataset, RecCollator, ensure_dir, Trie, prefix_allowed_tokens_fn, \
     setup_logging
@@ -15,7 +17,30 @@ from tqdm import tqdm
 os.environ["TOKENIZERS_PARALLELISM"] = 'false'
 
 
-from experiment import CollisionEvaluator, rank_candidates, normalize_sid, parse_metrics
+def beam_relevance(predictions, scores, targets, num_beams):
+    relevance = []
+    for index, target in enumerate(targets):
+        start = index * num_beams
+        end = start + num_beams
+        beams = zip(predictions[start:end], scores[start:end])
+        ranked = sorted(beams, key=lambda beam: beam[1], reverse=True)
+        relevance.append([int(prediction == target) for prediction, _ in ranked])
+    return relevance
+
+
+def metric_totals(relevance, metrics):
+    totals = {}
+    for name in metrics:
+        kind, cutoff = name.split('@')
+        k = int(cutoff)
+        if kind == 'hit':
+            totals[name] = sum(any(row[:k]) for row in relevance)
+        elif kind == 'ndcg':
+            totals[name] = sum(
+                match / math.log(rank + 2, 2)
+                for row in relevance for rank, match in enumerate(row[:k])
+            )
+    return totals
 
 
 if __name__ == '__main__':
@@ -43,18 +68,11 @@ if __name__ == '__main__':
     parser.add_argument('--user_prefix', type=str, default='<u_{}>', )
 
     # metrics
-    parser.add_argument(
-        '--sid_prefix_len', type=int, default=None,
-        help='Number of leading SID tokens defining a hit group (1..D; default: D)')
-    parser.add_argument('--metrics', type=str, default="['recall@5', 'recall@10', 'ndcg@5', 'ndcg@10']")
-
-    parser.add_argument('--results_file', type=str, default=None, help='Save JSON experiment results')
+    parser.add_argument('--metrics', type=str, default="['hit@5', 'hit@10', 'ndcg@5', 'ndcg@10']")
+    parser.add_argument('--results_file', type=str, default=None, help='Save JSON evaluation results')
     args = parser.parse_args()
-    parse_metrics(args.metrics)
-    if args.sid_prefix_len is None:
-        args.sid_prefix_len = args.D
-    if not 1 <= args.sid_prefix_len <= args.D:
-        parser.error('--sid_prefix_len must be between 1 and D')
+    metrics = ast.literal_eval(args.metrics)
+
     if args.num_beams < 1:
         parser.error('--num_beams must be positive')
 
@@ -86,16 +104,14 @@ if __name__ == '__main__':
 
     all_items = test_dataset.get_all_items()
 
-    evaluator = CollisionEvaluator(
-        test_dataset.indices, args.D, args.token_type, args.metrics,
-        sid_prefix_len=args.sid_prefix_len)
     if not len(test_dataset):
         raise ValueError('Test dataset is empty')
-    if max(int(m.split('@')[1]) for m in evaluator.metrics) > args.num_beams:
+    if max(int(m.split('@')[1]) for m in metrics) > args.num_beams:
         logging.warning('Some metric cutoffs exceed the beam count; ranks beyond beams are unavailable')
     candidate_ids = [tokenizer.encode(candidate) for candidate in sorted(all_items)]
     for code, ids in zip(sorted(all_items), candidate_ids):
-        if normalize_sid(tokenizer.decode(ids, skip_special_tokens=True)) != code:
+        decoded = tokenizer.decode(ids, skip_special_tokens=True)
+        if ''.join(decoded.split()) != code:
             raise ValueError('Checkpoint tokenizer does not represent this SID mapping: ' + code)
     candidate_trie = Trie(
         [
@@ -108,6 +124,7 @@ if __name__ == '__main__':
     test_dataloader = DataLoader(test_dataset, batch_size=args.batch_size, collate_fn=collator, pin_memory=True,
                                  num_workers=4)
 
+    totals = defaultdict(float)
 
     with torch.no_grad():
         # for batch in tqdm(test_dataloader, desc='[Testing]', disable=True):
@@ -137,12 +154,11 @@ if __name__ == '__main__':
             targets = tokenizer.batch_decode(targets, skip_special_tokens=True)
 
             scores = scores.detach().tolist()
-            for b, target in enumerate(targets):
-                lo, hi = b * args.num_beams, (b + 1) * args.num_beams
-                ranked = rank_candidates(predictions[lo:hi], scores[lo:hi], all_items)
-                evaluator.add(ranked, target)
+            relevance = beam_relevance(predictions, scores, targets, args.num_beams)
+            for name, value in metric_totals(relevance, metrics).items():
+                totals[name] += value
 
-    result = evaluator.result()
+    result = {'metrics': {name: value / len(test_dataset) for name, value in totals.items()}}
     result['settings'] = vars(args)
     result['checkpoint'] = ckpt_dir
     logging.info('evaluation result:\n%s', json.dumps(result, indent=2, ensure_ascii=False))

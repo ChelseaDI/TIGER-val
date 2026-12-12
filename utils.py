@@ -1,4 +1,3 @@
-from experiment import build_catalog
 from torch.utils.data import Dataset
 import os
 import json
@@ -166,9 +165,6 @@ class RecDataset(Dataset):
         self.prefix_allowed_tokens = None
 
         self._load_data()
-        self.sid_catalog, self.sid_class_sizes, self.collision_stats = build_catalog(
-            self.indices, self.D, self.token_type)
-        logging.info("SID catalog: %s", self.collision_stats)
         self._id2token()
 
         if mode == 'train':
@@ -279,7 +275,7 @@ class RecDataset(Dataset):
             if self.add_user_prefix:
                 user_prefix = self.user_prefix.format(user)
             one_data = dict()
-            history, target = seq[:-2][-self.max_len:], seq[-2]
+            history, target = seq[-self.max_len:-2], seq[-2]
 
             if self.add_user_prefix:
                 history = [user_prefix] + history
@@ -298,7 +294,7 @@ class RecDataset(Dataset):
             if self.add_user_prefix:
                 user_prefix = self.user_prefix.format(user)
             one_data = dict()
-            history, target = seq[:-1][-self.max_len:], seq[-1]
+            history, target = seq[-self.max_len:-1], seq[-1]
 
             if self.add_user_prefix:
                 history = [user_prefix] + history
